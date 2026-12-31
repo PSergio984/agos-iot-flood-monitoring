@@ -99,6 +99,13 @@ def _capture_frame() -> bytes:
     return Path(frame_path).read_bytes()
 
 
+class _NoRedirectConnect(websockets.connect):
+    """Refuse redirects; the library would resend the device key to the new address."""
+
+    def process_redirect(self, exc):
+        return exc
+
+
 async def run():
     uri = WEBSOCKET_SERVER_URL
     frame_count = 0
@@ -114,7 +121,7 @@ async def run():
         try:
             # Ping settings are configurable via .env to avoid keepalive timeouts
             # on slower or busy servers.
-            async with websockets.connect(
+            async with _NoRedirectConnect(
                 uri,
                 additional_headers=headers,
                 ping_interval=PING_INTERVAL,

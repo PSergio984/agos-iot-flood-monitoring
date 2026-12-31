@@ -196,7 +196,7 @@ def _send_precapture_status_image() -> None:
                     "ir_status": status_snapshot,
                 },
             )
-            if not ws_ok:
+            if not ws_ok and not get_ws_client().refused:
                 logger.warning("[CAMERA] WebSocket send failed for pre-capture status image")
 
         logger.info(
@@ -211,6 +211,11 @@ def _send_precapture_status_image() -> None:
                 os.remove(status_path)
             except Exception as cleanup_err:
                 logger.warning(f"Failed to clean up {status_path}: {cleanup_err}")
+
+
+# Wait after the server refuses the camera socket: doubles per refusal up to the max.
+WS_REFUSED_RETRY_INITIAL_S = 5.0
+WS_REFUSED_RETRY_MAX_S = 60.0
 
 
 class PersistentWebSocketClient:
@@ -236,6 +241,8 @@ class PersistentWebSocketClient:
         self._ws = None
         self._connected_at = 0.0
         self._last_ping_time = 0.0
+        self._refused_wait_s = 0.0
+        self._next_attempt_at = 0.0
         self._lock = threading.Lock()
         self._reader_thread = None
         self._stop_reader = threading.Event()
@@ -334,6 +341,18 @@ class PersistentWebSocketClient:
         with self._lock:
             self._close_locked()
 
+    @property
+    def refused(self) -> bool:
+        """True from a refused connection until the next successful one."""
+        return self._refused_wait_s > 0
+
+    def _record_refusal_locked(self, status):
+        self._refused_wait_s = min(
+            max(self._refused_wait_s * 2, WS_REFUSED_RETRY_INITIAL_S), WS_REFUSED_RETRY_MAX_S
+        )
+        self._next_attempt_at = time.monotonic() + self._refused_wait_s
+        logger.error(f"[WS] Connection refused (HTTP {status}), next try in {self._refused_wait_s:.0f}s")
+
     def _get_connection_locked(self):
         """Return active WebSocket connection or establish a new one (must hold self._lock)."""
         if not WEBSOCKET_AVAILABLE or not self.url or not self.ws_module:
@@ -351,19 +370,31 @@ class PersistentWebSocketClient:
             else:
                 self._close_locked()
 
+        if self.refused and time.monotonic() < self._next_attempt_at:
+            return None
+
         ws_timeout_exc, ws_closed_exc = self._get_exceptions()
 
         try:
-            logger.info(f"[WS] Connecting to {_safe_ws_url(self.url)}...")
-            extra_kwargs = {}
+            logger.debug(f"[WS] Connecting to {_safe_ws_url(self.url)}...")
+            # The library resends the key to the new address when it follows a redirect.
+            extra_kwargs = {"redirect_limit": 0}
             if self.ping_interval > 0:
                 extra_kwargs["ping_interval"] = self.ping_interval
                 extra_kwargs["ping_timeout"] = self.ping_timeout
             if IOT_API_KEY:
                 extra_kwargs["header"] = {"x-api-key": IOT_API_KEY}
-            else:
+            elif not self.refused:
                 logger.warning("[WS] IOT_API_KEY is not set; connection may be rejected with 403")
-            self._ws = self.ws_module.create_connection(self.url, timeout=10, **extra_kwargs)
+            ws = self.ws_module.create_connection(self.url, timeout=10, **extra_kwargs)
+            # The library reports an unfollowed redirect as a successful connection.
+            status = ws.getstatus()
+            if status != 101:
+                ws.shutdown()
+                self._record_refusal_locked(status)
+                return None
+            self._ws = ws
+            self._refused_wait_s = 0.0
             self._connected_at = time.monotonic()
             self._last_ping_time = time.monotonic()
             self._start_reader_locked()
@@ -376,7 +407,11 @@ class PersistentWebSocketClient:
         except OSError as e:
             logger.error(f"[WS] Network error connecting to {_safe_ws_url(self.url)}: {e}")
         except Exception as e:
-            logger.error(f"[WS] Failed to connect: {e}")
+            status = getattr(e, "status_code", None)
+            if status is not None:
+                self._record_refusal_locked(status)
+            else:
+                logger.error(f"[WS] Failed to connect: {e}")
 
         self._ws = None
         self._connected_at = 0.0
@@ -719,7 +754,7 @@ def camera_loop():
                                 "ir_status": get_ir_status_snapshot(),
                             },
                         )
-                        if not ws_ok:
+                        if not ws_ok and not get_ws_client().refused:
                             logger.warning(f"[CAMERA] WebSocket send failed for {path}")
                     if url:
                         logger.info(f"Camera: uploaded [{source_label}] {url}")
@@ -761,7 +796,7 @@ def camera_loop():
                                 "ir_status": get_ir_status_snapshot(),
                             },
                         )
-                        if not ws_ok:
+                        if not ws_ok and not get_ws_client().refused:
                             logger.warning(f"[CAMERA] WebSocket send failed for {path}")
                     if url:
                         logger.info(f"Camera: uploaded {url}")
