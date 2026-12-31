@@ -2,6 +2,8 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 
+from websocket import WebSocketBadStatusException
+
 import config
 import main
 
@@ -374,6 +376,90 @@ def test_persistent_websocket_client_proactive_age_refresh(monkeypatch, tmp_path
     assert created_sockets[0].closed is True
     assert created_sockets[1].closed is False
     client.close()
+
+
+def _make_ws_client(create_fn, **kwargs):
+    return main.PersistentWebSocketClient(
+        url="ws://localhost:9999/ws",
+        ws_module=FakeWebsocketModule(create_fn=create_fn),
+        **kwargs,
+    )
+
+
+def test_persistent_websocket_client_sends_device_key_header(monkeypatch):
+    connect_kwargs = []
+
+    def _create(_url, timeout, **kwargs):
+        connect_kwargs.append(kwargs)
+        return FakeWS()
+
+    monkeypatch.setattr(main, "IOT_API_KEY", "dummy-key")
+    client = _make_ws_client(_create)
+
+    assert client.get_connection() is not None
+    client.close()
+    assert [kw.get("header") for kw in connect_kwargs] == [{"x-api-key": "dummy-key"}]
+
+
+def test_persistent_websocket_client_warns_when_device_key_missing(monkeypatch, caplog):
+    connect_kwargs = []
+
+    def _create(_url, timeout, **kwargs):
+        connect_kwargs.append(kwargs)
+        return FakeWS()
+
+    monkeypatch.setattr(main, "IOT_API_KEY", "")
+    client = _make_ws_client(_create)
+
+    with caplog.at_level("WARNING"):
+        assert client.get_connection() is not None
+    client.close()
+    assert len(connect_kwargs) == 1
+    assert "header" not in connect_kwargs[0]
+    assert "[WS] IOT_API_KEY is not set" in caplog.text
+
+
+def test_persistent_websocket_client_resends_device_key_on_every_reconnect(monkeypatch, tmp_path):
+    image = tmp_path / "img.jpg"
+    image.write_bytes(b"jpeg-bytes")
+    headers = []
+    # 1st socket breaks on send, 2nd is recycled by age, 3rd stays open
+    sockets = [FakeWS(should_fail=True), FakeWS(), FakeWS()]
+
+    def _create(_url, timeout, **kwargs):
+        headers.append(kwargs.get("header"))
+        return sockets.pop(0)
+
+    current_time = 1000.0
+    monkeypatch.setattr(main.time, "monotonic", lambda: current_time)
+    monkeypatch.setattr(main, "IOT_API_KEY", "dummy-key")
+    client = _make_ws_client(_create, max_connection_age_s=10.0)
+
+    assert client.send(str(image)) is True
+    current_time = 1011.0
+    assert client.send(str(image)) is True
+    client.close()
+    assert headers == [{"x-api-key": "dummy-key"}] * 3
+
+
+def test_persistent_websocket_client_refused_connection_does_not_log_key(monkeypatch, tmp_path, caplog):
+    image = tmp_path / "img.jpg"
+    image.write_bytes(b"jpeg-bytes")
+    headers = []
+
+    def _refuse(_url, timeout, **kwargs):
+        headers.append(kwargs.get("header"))
+        raise WebSocketBadStatusException("Handshake status 403 Forbidden", 403)
+
+    monkeypatch.setattr(main, "IOT_API_KEY", "dummy-key")
+    client = _make_ws_client(_refuse)
+
+    with caplog.at_level("DEBUG"):
+        assert client.send(str(image)) is False
+    client.close()
+    assert headers == [{"x-api-key": "dummy-key"}]
+    assert "403" in caplog.text
+    assert "dummy-key" not in caplog.text
 
 
 def test_config_get_env_var(monkeypatch):

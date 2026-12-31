@@ -41,6 +41,9 @@ WEBSOCKET_SERVER_URL = os.getenv(
     "ws://localhost:8000/ws/rpi?camera_device_id=1&location_id=1",
 )
 
+# Device key sent as the x-api-key header when connecting.
+IOT_API_KEY = os.getenv("IOT_API_KEY", "")
+
 # Seconds between frames; 0 = single-shot mode.  Matches CAMERA_INTERVAL in .env.
 INTERVAL_SECONDS = float(os.getenv("CAMERA_INTERVAL", "0.5"))
 
@@ -100,6 +103,11 @@ async def run():
     uri = WEBSOCKET_SERVER_URL
     frame_count = 0
     reconnect_delay = 2  # seconds between reconnect attempts
+    headers = {}
+    if IOT_API_KEY:
+        headers["x-api-key"] = IOT_API_KEY
+    else:
+        print("⚠️  IOT_API_KEY is not set; connection may be rejected with 403")
 
     while True:
         print(f"Connecting to {uri} …")
@@ -108,6 +116,7 @@ async def run():
             # on slower or busy servers.
             async with websockets.connect(
                 uri,
+                additional_headers=headers,
                 ping_interval=PING_INTERVAL,
                 ping_timeout=PING_TIMEOUT,
                 close_timeout=CLOSE_TIMEOUT,
@@ -140,6 +149,9 @@ async def run():
 
         except websockets.exceptions.ConnectionClosedError as e:
             print(f"⚠️  Connection closed ({e}), reconnecting in {reconnect_delay}s …")
+            await asyncio.sleep(reconnect_delay)
+        except websockets.exceptions.InvalidStatus as e:
+            print(f"⚠️  Connection refused by server ({e}), retrying in {reconnect_delay}s …")
             await asyncio.sleep(reconnect_delay)
         except OSError as e:
             print(f"⚠️  Network error ({e}), reconnecting in {reconnect_delay}s …")

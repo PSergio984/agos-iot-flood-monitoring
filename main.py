@@ -359,6 +359,10 @@ class PersistentWebSocketClient:
             if self.ping_interval > 0:
                 extra_kwargs["ping_interval"] = self.ping_interval
                 extra_kwargs["ping_timeout"] = self.ping_timeout
+            if IOT_API_KEY:
+                extra_kwargs["header"] = {"x-api-key": IOT_API_KEY}
+            else:
+                logger.warning("[WS] IOT_API_KEY is not set; connection may be rejected with 403")
             self._ws = self.ws_module.create_connection(self.url, timeout=10, **extra_kwargs)
             self._connected_at = time.monotonic()
             self._last_ping_time = time.monotonic()
