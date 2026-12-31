@@ -2,6 +2,9 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+from websocket import WebSocketBadStatusException, WebSocketException
+
 import config
 import main
 
@@ -33,6 +36,9 @@ class FakeWS:
 
     def recv(self):
         return None
+
+    def getstatus(self):
+        return 101
 
     def close(self):
         self.closed = True
@@ -374,6 +380,215 @@ def test_persistent_websocket_client_proactive_age_refresh(monkeypatch, tmp_path
     assert created_sockets[0].closed is True
     assert created_sockets[1].closed is False
     client.close()
+
+
+def _make_ws_client(create_fn, **kwargs):
+    return main.PersistentWebSocketClient(
+        url="ws://localhost:9999/ws",
+        ws_module=FakeWebsocketModule(create_fn=create_fn),
+        **kwargs,
+    )
+
+
+def test_persistent_websocket_client_sends_device_key_header(monkeypatch):
+    connect_kwargs = []
+
+    def _create(_url, timeout, **kwargs):
+        connect_kwargs.append(kwargs)
+        return FakeWS()
+
+    monkeypatch.setattr(main, "IOT_API_KEY", "dummy-key")
+    client = _make_ws_client(_create)
+
+    assert client.get_connection() is not None
+    client.close()
+    assert [kw.get("header") for kw in connect_kwargs] == [{"x-api-key": "dummy-key"}]
+
+
+def test_persistent_websocket_client_warns_when_device_key_missing(monkeypatch, caplog):
+    connect_kwargs = []
+
+    def _create(_url, timeout, **kwargs):
+        connect_kwargs.append(kwargs)
+        return FakeWS()
+
+    monkeypatch.setattr(main, "IOT_API_KEY", "")
+    client = _make_ws_client(_create)
+
+    with caplog.at_level("WARNING"):
+        assert client.get_connection() is not None
+    client.close()
+    assert len(connect_kwargs) == 1
+    assert "header" not in connect_kwargs[0]
+    assert "[WS] IOT_API_KEY is not set" in caplog.text
+
+
+def test_persistent_websocket_client_resends_device_key_on_every_reconnect(monkeypatch, tmp_path):
+    image = tmp_path / "img.jpg"
+    image.write_bytes(b"jpeg-bytes")
+    headers = []
+    # 1st socket breaks on send, 2nd is recycled by age, 3rd stays open
+    sockets = [FakeWS(should_fail=True), FakeWS(), FakeWS()]
+
+    def _create(_url, timeout, **kwargs):
+        headers.append(kwargs.get("header"))
+        return sockets.pop(0)
+
+    current_time = 1000.0
+    monkeypatch.setattr(main.time, "monotonic", lambda: current_time)
+    monkeypatch.setattr(main, "IOT_API_KEY", "dummy-key")
+    client = _make_ws_client(_create, max_connection_age_s=10.0)
+
+    assert client.send(str(image)) is True
+    current_time = 1011.0
+    assert client.send(str(image)) is True
+    client.close()
+    assert headers == [{"x-api-key": "dummy-key"}] * 3
+
+
+def test_persistent_websocket_client_refused_connection_does_not_log_key(monkeypatch, tmp_path, caplog):
+    image = tmp_path / "img.jpg"
+    image.write_bytes(b"jpeg-bytes")
+    headers = []
+
+    def _refuse(_url, timeout, **kwargs):
+        headers.append(kwargs.get("header"))
+        raise WebSocketBadStatusException("Handshake status 403 Forbidden", 403)
+
+    monkeypatch.setattr(main, "IOT_API_KEY", "dummy-key")
+    client = _make_ws_client(_refuse)
+
+    with caplog.at_level("DEBUG"):
+        assert client.send(str(image)) is False
+    client.close()
+    assert headers == [{"x-api-key": "dummy-key"}]
+    assert "403" in caplog.text
+    assert "dummy-key" not in caplog.text
+
+
+def test_persistent_websocket_client_backs_off_after_refusals(monkeypatch, tmp_path, caplog):
+    image = tmp_path / "img.jpg"
+    image.write_bytes(b"jpeg-bytes")
+    attempts = []
+    refusing = True
+
+    def _create(_url, timeout, **kwargs):
+        attempts.append(current_time)
+        if refusing:
+            raise WebSocketBadStatusException(
+                "Handshake status 403 Forbidden -+-+- {'server': 'resp-header'} -+-+- None", 403
+            )
+        return FakeWS()
+
+    current_time = 1000.0
+    monkeypatch.setattr(main.time, "monotonic", lambda: current_time)
+    monkeypatch.setattr(main, "IOT_API_KEY", "dummy-key")
+    client = _make_ws_client(_create, max_connection_age_s=0)
+
+    with caplog.at_level("INFO"):
+        for second in range(200):
+            current_time = 1000.0 + second
+            assert client.send(str(image)) is False
+    assert [t - 1000.0 for t in attempts] == [0, 5, 15, 35, 75, 135, 195]
+    assert len(caplog.records) == len(attempts)
+    assert "HTTP 403" in caplog.text
+    assert "resp-header" not in caplog.text
+
+    # A successful connection resets the wait
+    refusing = False
+    current_time = 1255.0
+    assert client.send(str(image)) is True
+    client._close_locked()
+    refusing = True
+    attempts.clear()
+    for second in range(6):
+        current_time = 1300.0 + second
+        assert client.send(str(image)) is False
+    client.close()
+    assert attempts == [1300.0, 1305.0]
+
+
+def _return_redirect(_url, timeout, **kwargs):
+    ws = FakeWS()
+    ws.getstatus = lambda: 302
+    ws.shutdown = ws.close
+    return ws
+
+
+def _raise_redirect(_url, timeout, **kwargs):
+    raise WebSocketException("Redirect limit exhausted")
+
+
+@pytest.mark.parametrize(
+    "create_fn, reason",
+    [(_return_redirect, "HTTP 302"), (_raise_redirect, "redirect")],
+    ids=["websocket-client<=1.9.0", "websocket-client>=1.9.1"],
+)
+def test_persistent_websocket_client_treats_redirect_as_refusal(create_fn, reason, caplog):
+    client = _make_ws_client(create_fn)
+
+    assert client.get_connection() is None
+    client.close()
+    assert client.refused is True
+    assert f"[WS] Connection refused ({reason}), next try in 5s" in caplog.text
+
+
+def test_persistent_websocket_client_does_not_back_off_after_network_error(tmp_path):
+    image = tmp_path / "img.jpg"
+    image.write_bytes(b"jpeg-bytes")
+    attempts = []
+
+    def _create(_url, timeout, **kwargs):
+        attempts.append(1)
+        raise OSError("network unreachable")
+
+    client = _make_ws_client(_create)
+    assert client.send(str(image)) is False
+    assert client.send(str(image)) is False
+    client.close()
+    assert len(attempts) == 2
+
+
+def test_camera_loop_keeps_pace_and_logs_one_line_per_refusal(monkeypatch, tmp_path, caplog):
+    image = tmp_path / "img.jpg"
+    image.write_bytes(b"jpeg-bytes")
+    status_image = tmp_path / "status.jpg"
+    waits = []
+
+    def _build_status_image():
+        status_image.write_bytes(b"status")
+        return str(status_image)
+
+    def _refuse(_url, timeout, **kwargs):
+        raise WebSocketBadStatusException("Handshake status 403 Forbidden", 403)
+
+    main.close_ws_client()
+    monkeypatch.setattr(main, "_websocket", FakeWebsocketModule(create_fn=_refuse))
+    monkeypatch.setattr(main, "WEBSOCKET_AVAILABLE", True)
+    monkeypatch.setattr(main, "WEBSOCKET_SERVER_URL", "ws://localhost:9000/ws")
+    monkeypatch.setattr(main, "IOT_API_KEY", "dummy-key")
+    monkeypatch.setattr(main, "ENABLE_WEBSOCKET_SEND", True)
+    monkeypatch.setattr(main, "ENABLE_CLOUDINARY_UPLOAD", False)
+    monkeypatch.setattr(main, "CAMERA_SEND_PRECAPTURE_STATUS_IMAGE", True)
+    monkeypatch.setattr(main, "build_ir_status_image", _build_status_image)
+    monkeypatch.setattr(main, "_USE_STATIC_IMAGES", True)
+    monkeypatch.setattr(main, "_next_static_image", lambda: ("normal", image))
+    monkeypatch.setattr(main, "_evaluate_and_gate_frame", lambda *a, **kw: True)
+    monkeypatch.setattr(main, "is_night_sleep_hours", lambda: False)
+    monkeypatch.setattr(main, "CAMERA_INTERVAL", 1.0)
+    monkeypatch.setattr(main.time, "monotonic", lambda: 1000.0)
+    monkeypatch.setattr(
+        main, "stop_event", SimpleNamespace(is_set=lambda: len(waits) >= 3, wait=waits.append)
+    )
+
+    with caplog.at_level("INFO"):
+        main.camera_loop()
+    main.close_ws_client()
+
+    assert waits == [1.0, 1.0, 1.0]
+    socket_lines = [m for m in caplog.messages if "[WS]" in m or "WebSocket" in m]
+    assert len(socket_lines) == 1
+    assert "HTTP 403" in socket_lines[0]
 
 
 def test_config_get_env_var(monkeypatch):
