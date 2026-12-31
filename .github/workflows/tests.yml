@@ -36,5 +36,9 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt -r requirements-dev.txt
 
+      - name: Remove RPi.GPIO
+        # It raises RuntimeError on import off a Raspberry Pi; the tests fake it.
+        run: pip uninstall -y RPi.GPIO
+
       - name: Pytest
         run: pytest
