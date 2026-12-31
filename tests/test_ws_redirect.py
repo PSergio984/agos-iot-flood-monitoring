@@ -45,10 +45,12 @@ def test_main_client_treats_redirect_as_refusal(monkeypatch, tmp_path, caplog):
     async def _connect(url):
         client = main.PersistentWebSocketClient(url=url)
         assert await asyncio.to_thread(client.send, str(image)) is False
+        # Still waiting after the refusal, so this makes no second request
+        assert await asyncio.to_thread(client.send, str(image)) is False
         await asyncio.to_thread(client.close)
 
     assert asyncio.run(_connect_through_redirect(_connect)) == (["dummy-key"], [])
-    assert "HTTP 302" in caplog.text
+    assert "[WS] Connection refused (" in caplog.text
 
 
 def test_ws_sender_does_not_follow_redirect(monkeypatch):

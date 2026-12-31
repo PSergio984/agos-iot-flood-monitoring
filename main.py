@@ -346,12 +346,12 @@ class PersistentWebSocketClient:
         """True from a refused connection until the next successful one."""
         return self._refused_wait_s > 0
 
-    def _record_refusal_locked(self, status):
+    def _record_refusal_locked(self, reason):
         self._refused_wait_s = min(
             max(self._refused_wait_s * 2, WS_REFUSED_RETRY_INITIAL_S), WS_REFUSED_RETRY_MAX_S
         )
         self._next_attempt_at = time.monotonic() + self._refused_wait_s
-        logger.error(f"[WS] Connection refused (HTTP {status}), next try in {self._refused_wait_s:.0f}s")
+        logger.error(f"[WS] Connection refused ({reason}), next try in {self._refused_wait_s:.0f}s")
 
     def _get_connection_locked(self):
         """Return active WebSocket connection or establish a new one (must hold self._lock)."""
@@ -387,11 +387,11 @@ class PersistentWebSocketClient:
             elif not self.refused:
                 logger.warning("[WS] IOT_API_KEY is not set; connection may be rejected with 403")
             ws = self.ws_module.create_connection(self.url, timeout=10, **extra_kwargs)
-            # The library reports an unfollowed redirect as a successful connection.
+            # websocket-client up to 1.9.0 reports an unfollowed redirect as a successful connection.
             status = ws.getstatus()
             if status != 101:
                 ws.shutdown()
-                self._record_refusal_locked(status)
+                self._record_refusal_locked(f"HTTP {status}")
                 return None
             self._ws = ws
             self._refused_wait_s = 0.0
@@ -409,7 +409,10 @@ class PersistentWebSocketClient:
         except Exception as e:
             status = getattr(e, "status_code", None)
             if status is not None:
-                self._record_refusal_locked(status)
+                self._record_refusal_locked(f"HTTP {status}")
+            elif "Redirect limit exhausted" in str(e):
+                # websocket-client 1.9.1+ raises this for an unfollowed redirect, with no status code.
+                self._record_refusal_locked("redirect")
             else:
                 logger.error(f"[WS] Failed to connect: {e}")
 

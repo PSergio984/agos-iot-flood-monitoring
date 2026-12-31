@@ -2,7 +2,8 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 
-from websocket import WebSocketBadStatusException
+import pytest
+from websocket import WebSocketBadStatusException, WebSocketException
 
 import config
 import main
@@ -505,6 +506,31 @@ def test_persistent_websocket_client_backs_off_after_refusals(monkeypatch, tmp_p
         assert client.send(str(image)) is False
     client.close()
     assert attempts == [1300.0, 1305.0]
+
+
+def _return_redirect(_url, timeout, **kwargs):
+    ws = FakeWS()
+    ws.getstatus = lambda: 302
+    ws.shutdown = ws.close
+    return ws
+
+
+def _raise_redirect(_url, timeout, **kwargs):
+    raise WebSocketException("Redirect limit exhausted")
+
+
+@pytest.mark.parametrize(
+    "create_fn, reason",
+    [(_return_redirect, "HTTP 302"), (_raise_redirect, "redirect")],
+    ids=["websocket-client<=1.9.0", "websocket-client>=1.9.1"],
+)
+def test_persistent_websocket_client_treats_redirect_as_refusal(create_fn, reason, caplog):
+    client = _make_ws_client(create_fn)
+
+    assert client.get_connection() is None
+    client.close()
+    assert client.refused is True
+    assert f"[WS] Connection refused ({reason}), next try in 5s" in caplog.text
 
 
 def test_persistent_websocket_client_does_not_back_off_after_network_error(tmp_path):
